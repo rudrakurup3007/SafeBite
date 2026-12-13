@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -24,23 +25,30 @@ def _post_gemini(model: str, api_key: str, prompt: str, max_tokens: int, use_sea
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0.25,
-            "maxOutputTokens": max(max_tokens, 600),
-            "thinkingConfig": {"thinkingBudget": 0},
+            "maxOutputTokens": max(max_tokens, 1024),
         },
     }
     if use_search:
         body["tools"] = [{"google_search": {}}]
 
-    r = httpx.post(
-        url,
-        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        json=body,
-        timeout=25,
-    )
-    if not r.is_success:
-        log.error("Gemini analysis error (%s) on %s (search=%s): %s", r.status_code, model, use_search, r.text)
-        r.raise_for_status()
+    r: httpx.Response | None = None
+    for attempt in range(2):
+        r = httpx.post(
+            url,
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            json=body,
+            timeout=25,
+        )
+        if r.status_code in (429, 503) and attempt == 0:
+            log.warning("Gemini analysis (%s) hit %s, retrying...", model, r.status_code)
+            time.sleep(1.5)
+            continue
+        if not r.is_success:
+            log.error("Gemini analysis error (%s) on %s (search=%s): %s", r.status_code, model, use_search, r.text)
+            r.raise_for_status()
+        break
 
+    assert r is not None
     data = r.json()
     cand = data.get("candidates", [{}])[0]
     parts = cand.get("content", {}).get("parts", [])
