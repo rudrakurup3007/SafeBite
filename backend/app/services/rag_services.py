@@ -1,7 +1,9 @@
-"""SafeBite RAG Service — retrieves grounded excerpts from ChromaDB and synthesizes answers with Gemini."""
+"""SafeBite RAG Service — retrieves grounded excerpts from ChromaDB when available,
+and falls back gracefully to profile-aware Gemini guidance in lightweight cloud deployments."""
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -86,6 +88,49 @@ def retrieve_chunks(
     return chunks
 
 
+def _generate_chat_answer(prompt: str, api_key: str) -> str:
+    s = get_settings()
+    primary = getattr(s, "GEMINI_ANALYSIS_MODEL", "") or s.GEMINI_MODEL
+    secondary = s.GEMINI_MODEL if s.GEMINI_MODEL and s.GEMINI_MODEL != primary else None
+    models = [m for m in (primary, secondary) if m]
+
+    body = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.25,
+            "maxOutputTokens": 1024,
+        },
+    }
+
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(2):
+            try:
+                r = httpx.post(
+                    url,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=body,
+                    timeout=25,
+                )
+                if r.status_code in (429, 503) and attempt == 0:
+                    log.warning("RAG Gemini (%s) hit %s, retrying...", model, r.status_code)
+                    time.sleep(1.5)
+                    continue
+                if not r.is_success:
+                    log.error("RAG Gemini error (%s) on %s: %s", r.status_code, model, r.text)
+                    r.raise_for_status()
+                cand = r.json().get("candidates", [{}])[0]
+                parts = cand.get("content", {}).get("parts", [])
+                text = " ".join(p.get("text", "").strip() for p in parts if isinstance(p, dict)).strip()
+                if text:
+                    return text
+            except Exception as e:
+                log.warning("RAG Gemini attempt failed (%s): %s", model, e)
+                break
+
+    return "I'm having trouble reaching the AI assistant right now. Please try again in a few seconds."
+
+
 def ask_knowledge_base(
     question: str,
     profile: dict | None = None,
@@ -93,9 +138,14 @@ def ask_knowledge_base(
     history: list[dict[str, str]] | None = None,
     top_k: int = 5,
 ) -> dict[str, Any]:
-    """Retrieves relevant PDF chunks from ChromaDB and generates a personalized, cited response via Gemini."""
+    """Retrieves relevant PDF chunks from ChromaDB if installed, then generates a personalized response via Gemini."""
     s = get_settings()
-    chunks = retrieve_chunks(question=question, top_k=top_k, category=category)
+
+    try:
+        chunks = retrieve_chunks(question=question, top_k=top_k, category=category)
+    except Exception as e:
+        log.info("Vector knowledge base unavailable (%s); using direct Gemini dietary assistant mode.", e)
+        chunks = []
 
     seen_sources: set[tuple] = set()
     sources: list[dict[str, Any]] = []
@@ -119,7 +169,7 @@ def ask_knowledge_base(
     context_text = (
         "\n\n".join(context_blocks)
         if context_blocks
-        else "No matching excerpts found in the knowledge base."
+        else "Answer using established food-safety and nutrition principles tailored to the user's dietary profile."
     )
 
     history_text = ""
@@ -146,17 +196,16 @@ def ask_knowledge_base(
 
     prompt = (
         "You are SafeBite's Food Safety & Nutrition Assistant. Answer the user's question clearly, accurately, "
-        "and concisely using the retrieved FSSAI / nutrition reference excerpts below.\n"
+        "and concisely using any retrieved FSSAI / nutrition reference excerpts below and the user's dietary profile.\n"
         "Formatting & Style Rules:\n"
         "- Start with a brief 1-2 sentence overview tailored to the user's dietary profile.\n"
         "- Organize key points under clean section headers (using ### Section Title) and concise bullet points (using - **Label:** explanation).\n"
-        "- Do NOT repeat the PDF filename or page numbers in parentheses after every bullet—sources are already shown separately in the UI.\n"
-        "- If the excerpts do not fully cover the question, clearly state what the documents say and add brief, "
-        "evidence-based guidance without inventing regulatory facts.\n"
+        "- Do NOT repeat PDF filenames or page numbers in parentheses after every bullet—sources are shown separately in the UI when available.\n"
+        "- Do NOT mention internal system details like 'local vector store' or 'ChromaDB'.\n"
         "- Never provide a medical diagnosis.\n\n"
         f"{profile_text}"
         f"{history_text}"
-        f"Retrieved Knowledge Base Excerpts:\n{context_text}\n\n"
+        f"Reference Context:\n{context_text}\n\n"
         f"User Question: {question}"
     )
 
@@ -167,33 +216,7 @@ def ask_knowledge_base(
             "chunks": chunks,
         }
 
-    model = getattr(s, "GEMINI_ANALYSIS_MODEL", "") or s.GEMINI_MODEL
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-    body = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.2,
-            "maxOutputTokens": 600,
-        },
-    }
-
-    try:
-        r = httpx.post(
-            url,
-            headers={"x-goog-api-key": s.OCR_API_KEY.strip(), "Content-Type": "application/json"},
-            json=body,
-            timeout=25,
-        )
-        if not r.is_success:
-            log.error("RAG Gemini error (%s): %s", r.status_code, r.text)
-            r.raise_for_status()
-        cand = r.json().get("candidates", [{}])[0]
-        parts = cand.get("content", {}).get("parts", [])
-        answer = " ".join(p.get("text", "").strip() for p in parts if isinstance(p, dict)).strip()
-    except Exception as e:
-        log.error("RAG Gemini generation failed: %s", e)
-        answer = "I retrieved the relevant regulatory excerpts below, though AI synthesis is temporarily busy."
-
+    answer = _generate_chat_answer(prompt, s.OCR_API_KEY.strip())
     return {
         "answer": answer,
         "sources": sources,
